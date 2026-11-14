@@ -434,6 +434,66 @@ def audio_sinks():
     return out
 
 
+_PORT_RE = re.compile(
+    r"^([A-Za-z0-9_.\-]+):\s*(.*?)\s*\(type:.*?"
+    r"(not available|availability unknown|available)\s*\)\s*$")
+
+
+def sink_ports(sink_name):
+    """Output ports of a sink, as [{port, desc, available, active}].
+
+    Plugging 3.5 mm headphones doesn't make a new sink — it flips the active
+    PORT on the same analog sink (speaker -> headphones) via jack sensing. A
+    port with "not available" is unplugged; "available"/"availability unknown"
+    are selectable. Most USB/HDMI/Bluetooth sinks have a single port."""
+    ports, in_block, active = [], False, None
+    for raw in run(["pactl", "list", "sinks"]).stdout.splitlines():
+        s = raw.strip()
+        m = re.match(r"Name:\s*(.+)", s)
+        if m:
+            in_block = (m.group(1) == sink_name)
+            continue
+        if not in_block:
+            continue
+        m = re.match(r"Active Port:\s*(.+)", s)
+        if m:
+            active = m.group(1)
+            continue
+        m = _PORT_RE.match(s)
+        if m:
+            ports.append({"port": m.group(1), "desc": m.group(2),
+                          "available": m.group(3) != "not available"})
+    for p in ports:
+        p["active"] = (p["port"] == active)
+    return ports
+
+
+def set_sink_port(sink_name, port):
+    run_log(["pactl", "set-sink-port", sink_name, port],
+            f"sink port {sink_name} -> {port}")
+
+
+def output_targets():
+    """Flattened list of things the user can send sound to, for the picker.
+
+    A sink with more than one port (the analog jack: Speakers + Headphones) is
+    split into one target per *usable* port so the headphone jack shows up and
+    can be selected; every other sink stays a single target."""
+    targets = []
+    for s in audio_sinks():
+        ports = sink_ports(s["name"])
+        if len(ports) > 1:
+            usable = [p for p in ports if p["available"]] or ports
+            for p in usable:
+                targets.append({"kind": "port", "name": s["name"],
+                                "port": p["port"], "bt": s["bt"],
+                                "desc": p["desc"]})
+        else:
+            targets.append({"kind": "sink", "name": s["name"],
+                            "port": None, "bt": s["bt"], "desc": s["desc"]})
+    return targets
+
+
 def combine_sink_present():
     return any(p.split("\t")[1:2] == [COMBINE_SINK]
                for p in run(["pactl", "list", "short", "sinks"]).stdout.splitlines())
@@ -1516,7 +1576,11 @@ class SettingsWindow(Adw.PreferencesWindow):
             self._audio_members_group.add(row)
             self._member_rows.append(row)
 
-        labels = [s["desc"] for s in self._audio_sinks] + ["All speakers at once"]
+        # Picker targets: one per usable port (so the headphone jack shows up),
+        # one per other sink, then the combined option.
+        self._audio_targets = output_targets()
+        self._audio_target_sig = [(t["name"], t["port"]) for t in self._audio_targets]
+        labels = [t["desc"] for t in self._audio_targets] + ["All speakers at once"]
         self._guard("sink", True)
         self.combo_sink.set_model(Gtk.StringList.new(labels))
         self._refresh_sink_combo(guarded=True)
@@ -1527,11 +1591,19 @@ class SettingsWindow(Adw.PreferencesWindow):
 
     def _refresh_sink_combo(self, guarded=False):
         cur = default_sink()
+        targets = getattr(self, "_audio_targets", [])
         if cur == COMBINE_SINK:
-            i = len(self._audio_sinks)
+            i = len(targets)
         else:
-            i = next((j for j, s in enumerate(self._audio_sinks)
-                      if s["name"] == cur), 0)
+            # Prefer the target whose port is the sink's active port; fall back
+            # to the first target on that sink.
+            active = {p["port"] for p in sink_ports(cur) if p.get("active")} if cur else set()
+            i = next((j for j, t in enumerate(targets)
+                      if t["name"] == cur and t["kind"] == "port"
+                      and t["port"] in active), None)
+            if i is None:
+                i = next((j for j, t in enumerate(targets)
+                          if t["name"] == cur), 0)
         if not guarded:
             self._guard("sink", True)
         self.combo_sink.set_selected(i)
@@ -1542,7 +1614,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         if self._guarded("sink"):
             return
         idx = row.get_selected()
-        if idx == len(self._audio_sinks):              # "All speakers at once"
+        if idx == len(self._audio_targets):            # "All speakers at once"
             members = self._selected_members()
             if len(members) < 2:
                 self.toast("Tick at least two outputs below first")
@@ -1556,9 +1628,11 @@ class SettingsWindow(Adw.PreferencesWindow):
                 self._refresh_sink_combo()
         else:
             stop_combine()
-            s = self._audio_sinks[idx]
-            set_default_sink(s["name"])
-            self.toast(f"Playing on {s['desc']}")
+            t = self._audio_targets[idx]
+            set_default_sink(t["name"])
+            if t["kind"] == "port":                    # route to the chosen jack
+                set_sink_port(t["name"], t["port"])
+            self.toast(f"Playing on {t['desc']}")
 
     def _on_member_toggle(self, name, row):
         self._member_state[name] = row.get_active()
@@ -1595,14 +1669,22 @@ class SettingsWindow(Adw.PreferencesWindow):
         return False
 
     def _audio_poll(self):
-        """Keep the device list in step with what's actually connected."""
+        """Keep the device list in step with what's actually connected —
+        including the 3.5 mm jack, which changes ports (not the sink name) when
+        you plug or unplug headphones."""
         names = [s["name"] for s in audio_sinks()]
-        if names != self._audio_sink_names:
+        targets = output_targets()
+        sig = [(t["name"], t["port"]) for t in targets]
+        if names != self._audio_sink_names or sig != getattr(self, "_audio_target_sig", None):
             self._rebuild_audio_lists()
             if combine_sink_present():
                 desired = self._selected_members()
                 if desired != self._applied_members:
                     self._apply_combine_live()
+        else:
+            # Same outputs, but the active port may have flipped (jack sensing
+            # auto-switched speaker <-> headphones): keep the selection honest.
+            self._refresh_sink_combo()
         return True
 
     # ===== Date & Time =====
