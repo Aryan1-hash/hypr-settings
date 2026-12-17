@@ -3,3 +3,6 @@ __pycache__/
 logs/
 *.bak
 *.log
+
+# graphify knowledge graph output (local)
+graphify-out/

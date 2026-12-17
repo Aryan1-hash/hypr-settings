@@ -20,6 +20,7 @@ import time
 import shutil
 import datetime
 import subprocess
+import threading
 
 HOME = os.path.expanduser("~")
 # Where the helper scripts live — next to this file (repo / user / system install),
@@ -41,7 +42,9 @@ def _find_script(name):
 SHARE = os.path.join(HOME, ".local", "share", "hypr-settings")
 CONF_DIR = os.path.join(HOME, ".config", "hypr-settings")
 AUTOHIDE_CONF = os.path.join(CONF_DIR, "autohide.conf")
-DAEMON = _find_script("waybar-autohide.sh")
+# Auto-hide runs inside Hyprland (scripts/waybar_autohide.lua, installed next
+# to hyprland.lua); this file only reports whether its timer is running.
+AUTOHIDE_STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "waybar-autohide.state")
 LOG_DIR = os.path.join(SHARE, "logs")
 ACTIONS_LOG = os.path.join(LOG_DIR, "actions.log")
 BACKUP_DIR = os.path.join(LOG_DIR, "backups")
@@ -246,19 +249,32 @@ def write_conf(vals):
 
 
 def daemon_running():
-    return run(["pgrep", "-f", "waybar-autohide.sh"]).returncode == 0
+    """True while the in-Hyprland auto-hide timer is running."""
+    try:
+        with open(AUTOHIDE_STATE) as f:
+            return f.read().strip() == "running"
+    except OSError:
+        return False
+
+
+# Re-read autohide.conf inside Hyprland: start/restart the timer when
+# ENABLED=1, stop it and show the bar when ENABLED=0. Takes effect at once.
+_AUTOHIDE_APPLY = ('local ok, m = pcall(require, "waybar_autohide") '
+                   'if ok and type(m) == "table" then m.apply(true) end')
+
+
+def apply_autohide(what):
+    # The old bash loop may still be running from before the update.
+    run(["pkill", "-f", "waybar-autohide.sh"])
+    run_log(["hyprctl", "eval", _AUTOHIDE_APPLY], what)
 
 
 def start_daemon():
-    run(["pkill", "-f", "waybar-autohide.sh"])
-    time.sleep(0.3)
-    run_bg(["bash", DAEMON])
+    apply_autohide("start/restart auto-hide (Lua)")
 
 
 def stop_daemon():
-    run_log(["pkill", "-f", "waybar-autohide.sh"], "stop autohide daemon")
-    time.sleep(0.3)
-    ensure_waybar_visible()
+    apply_autohide("stop auto-hide (Lua)")
 
 
 def restart_waybar():
@@ -272,41 +288,49 @@ def restart_waybar():
 
 
 # ---------- login persistence (remember auto-hide across logins) ----------
-# A guarded block in the user's hyprland.lua starts the daemon at login. The
-# daemon reads autohide.conf and exits at once when auto-hide is off, so the
-# bar comes back in whatever state it was left in — and it costs nothing when
-# disabled.
+# A guarded block in the user's hyprland.lua loads waybar_autohide.lua at login
+# and on every reload. It reads autohide.conf and starts no timer at all when
+# auto-hide is off, so it costs nothing when disabled.
 _HOOK_BEGIN = "-- >>> hypr-settings waybar auto-hide >>>"
 _HOOK_END = "-- <<< hypr-settings waybar auto-hide <<<"
+_HOOK_BLOCK = (
+    f"{_HOOK_BEGIN}\n"
+    "-- Waybar auto-hide runs inside Hyprland (~/.config/hypr/waybar_autohide.lua):\n"
+    "-- one in-process timer, no daemon, nothing spawned per tick. It reads\n"
+    "-- ~/.config/hypr-settings/autohide.conf; with ENABLED=0 no timer exists.\n"
+    "do\n"
+    '  local ok, ah = pcall(require, "waybar_autohide")\n'
+    '  if ok and type(ah) == "table" then pcall(ah.setup) end\n'
+    "end\n"
+    f"{_HOOK_END}\n"
+)
+
+
+def _read_hyprland_lua():
+    try:
+        with open(HYPRLAND_LUA) as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
 
 
 def login_hook_installed():
-    try:
-        with open(HYPRLAND_LUA) as f:
-            return _HOOK_BEGIN in f.read()
-    except FileNotFoundError:
-        return False
+    return _HOOK_BEGIN in _read_hyprland_lua()
 
 
 def ensure_login_hook():
-    """Install the at-login autostart into hyprland.lua (idempotent)."""
-    if login_hook_installed():
+    """Install (or upgrade the old bash-daemon version of) the hyprland.lua block."""
+    src = _read_hyprland_lua()
+    pat = re.compile(re.escape(_HOOK_BEGIN) + r".*?" + re.escape(_HOOK_END) + r"\n?", re.S)
+    m = pat.search(src)
+    if m and m.group(0) == _HOOK_BLOCK:
         return
-    block = (
-        f"\n{_HOOK_BEGIN}\n"
-        "-- Restore the Waybar auto-hide state from your last session at login.\n"
-        "-- The daemon reads ~/.config/hypr-settings/autohide.conf and exits\n"
-        "-- immediately if auto-hide is off, so this is free when disabled.\n"
-        'hl.on("hyprland.start", function()\n'
-        f'  hl.exec_cmd("{DAEMON}")\n'
-        "end)\n"
-        f"{_HOOK_END}\n"
-    )
+    new = pat.sub(lambda _: _HOOK_BLOCK, src, count=1) if m else src + "\n" + _HOOK_BLOCK
     try:
         backup_file(HYPRLAND_LUA)
-        with open(HYPRLAND_LUA, "a") as f:
-            f.write(block)
-        log("installed login hook in hyprland.lua")
+        with open(HYPRLAND_LUA, "w") as f:
+            f.write(new)
+        log(("upgraded" if m else "installed") + " auto-hide block in hyprland.lua")
     except Exception as e:  # noqa: BLE001
         log(f"login hook install FAILED: {e}")
 
@@ -327,7 +351,7 @@ IDLE_LISTENERS = [
     # key,       label,                    signature in the on-timeout command
     ("dim",     "Dim the screen",         r"brightnessctl"),
     ("lock",    "Lock the screen",        r"lock-session"),
-    ("dpms",    "Turn the screen off",    r"dpms\s+off"),
+    ("dpms",    "Turn the screen off",    r"dpms(?:\s+off|\(\{\s*action\s*=\s*[\"']off)"),
     ("suspend", "Suspend",                r"systemctl\s+suspend"),
 ]
 
@@ -432,6 +456,66 @@ def audio_sinks():
         out.append({"name": name, "bt": name.startswith("bluez_output"),
                     "desc": descs.get(name, name)})
     return out
+
+
+_PORT_RE = re.compile(
+    r"^([A-Za-z0-9_.\-]+):\s*(.*?)\s*\(type:.*?"
+    r"(not available|availability unknown|available)\s*\)\s*$")
+
+
+def sink_ports(sink_name):
+    """Output ports of a sink, as [{port, desc, available, active}].
+
+    Plugging 3.5 mm headphones doesn't make a new sink — it flips the active
+    PORT on the same analog sink (speaker -> headphones) via jack sensing. A
+    port with "not available" is unplugged; "available"/"availability unknown"
+    are selectable. Most USB/HDMI/Bluetooth sinks have a single port."""
+    ports, in_block, active = [], False, None
+    for raw in run(["pactl", "list", "sinks"]).stdout.splitlines():
+        s = raw.strip()
+        m = re.match(r"Name:\s*(.+)", s)
+        if m:
+            in_block = (m.group(1) == sink_name)
+            continue
+        if not in_block:
+            continue
+        m = re.match(r"Active Port:\s*(.+)", s)
+        if m:
+            active = m.group(1)
+            continue
+        m = _PORT_RE.match(s)
+        if m:
+            ports.append({"port": m.group(1), "desc": m.group(2),
+                          "available": m.group(3) != "not available"})
+    for p in ports:
+        p["active"] = (p["port"] == active)
+    return ports
+
+
+def set_sink_port(sink_name, port):
+    run_log(["pactl", "set-sink-port", sink_name, port],
+            f"sink port {sink_name} -> {port}")
+
+
+def output_targets():
+    """Flattened list of things the user can send sound to, for the picker.
+
+    A sink with more than one port (the analog jack: Speakers + Headphones) is
+    split into one target per *usable* port so the headphone jack shows up and
+    can be selected; every other sink stays a single target."""
+    targets = []
+    for s in audio_sinks():
+        ports = sink_ports(s["name"])
+        if len(ports) > 1:
+            usable = [p for p in ports if p["available"]] or ports
+            for p in usable:
+                targets.append({"kind": "port", "name": s["name"],
+                                "port": p["port"], "bt": s["bt"],
+                                "desc": p["desc"]})
+        else:
+            targets.append({"kind": "sink", "name": s["name"],
+                            "port": None, "bt": s["bt"], "desc": s["desc"]})
+    return targets
 
 
 def combine_sink_present():
@@ -730,6 +814,106 @@ def current_layout():
     return None
 
 
+# ---------- Wi-Fi band helpers ----------
+_WIFI_BAND_LABELS = {"bg": "2.4 GHz", "a": "5 GHz", "auto": "Auto"}
+
+
+def _band_from_freq(freq_mhz):
+    """Map a channel frequency in MHz to ('bg'|'a'|None, display label|None)."""
+    if not freq_mhz:
+        return None, None
+    if 2400 <= freq_mhz <= 2500:
+        return "bg", "2.4 GHz"
+    if 5000 <= freq_mhz <= 5900:
+        return "a", "5 GHz"
+    if freq_mhz > 5900:
+        return None, "6 GHz"
+    return None, None
+
+
+def active_wifi_info():
+    """Return {'name', 'uuid', 'device'} for the active Wi-Fi connection, or None."""
+    cp = run(["nmcli", "-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show", "--active"])
+    for line in cp.stdout.splitlines():
+        parts = re.split(r"(?<!\\):", line)
+        if len(parts) >= 4 and "wireless" in parts[-2]:
+            return {
+                "name": ":".join(parts[:-3]).replace("\\:", ":"),
+                "uuid": parts[-3],
+                "device": parts[-1],
+            }
+    return None
+
+
+def wifi_freq_mhz(dev):
+    """Return the current Wi-Fi frequency in MHz without triggering a scan."""
+    if dev and have("iw"):
+        cp = run(["iw", "dev", dev, "link"])
+        m = re.search(r"\bfreq:\s*(\d+(?:\.\d+)?)", cp.stdout)
+        if m:
+            return int(round(float(m.group(1))))
+    cp = run(["nmcli", "-t", "-f", "IN-USE,FREQ", "dev", "wifi", "list", "--rescan", "no"])
+    for line in cp.stdout.splitlines():
+        if line.startswith("*:"):
+            m = re.search(r"(\d+)\s*MHz", line)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def wifi_band_profile(uuid):
+    """Return ('auto'|'bg'|'a', bssid) stored on a NetworkManager Wi-Fi profile."""
+    cp = run(["nmcli", "-t", "-f", "802-11-wireless.band,802-11-wireless.bssid",
+              "connection", "show", "uuid", uuid])
+    band, bssid = "", ""
+    for line in cp.stdout.splitlines():
+        if line.startswith("802-11-wireless.band:"):
+            band = line.split(":", 1)[1].strip()
+        elif line.startswith("802-11-wireless.bssid:"):
+            bssid = line.split(":", 1)[1].replace("\\:", ":").strip()
+    return (band if band in ("bg", "a") else "auto"), bssid
+
+
+def switch_wifi_band(info, target):
+    """Pin or unpin the active Wi-Fi connection band ('bg', 'a', or 'auto')."""
+    uuid, dev, name = info["uuid"], info["device"], info["name"]
+    label = _WIFI_BAND_LABELS.get(target, target)
+    prev_band, prev_bssid = wifi_band_profile(uuid)
+    cur_band, _ = _band_from_freq(wifi_freq_mhz(dev))
+
+    nm_band = "" if target == "auto" else target
+    mod_cmd = ["nmcli", "connection", "modify", "uuid", uuid,
+               "802-11-wireless.band", nm_band]
+    if prev_bssid:
+        mod_cmd += ["802-11-wireless.bssid", ""]
+    cp = run_log(mod_cmd, f"wifi band {target}")
+    if cp.returncode != 0:
+        return False, "Couldn't update Wi-Fi band — see Logs"
+
+    if target == "auto":
+        return True, "Wi-Fi band set to Auto"
+    if cur_band == target and not prev_bssid:
+        return True, f"Pinned {name} to {label}"
+
+    up = run_log(["nmcli", "connection", "up", "uuid", uuid], f"wifi reconnect {target}")
+    new_band = None
+    if up.returncode == 0:
+        for _ in range(3):
+            new_band, _ = _band_from_freq(wifi_freq_mhz(dev))
+            if new_band is not None:
+                break
+            time.sleep(0.2)
+    if up.returncode != 0 or (new_band is not None and new_band != target):
+        rb_cmd = ["nmcli", "connection", "modify", "uuid", uuid,
+                  "802-11-wireless.band", "" if prev_band == "auto" else prev_band]
+        if prev_bssid:
+            rb_cmd += ["802-11-wireless.bssid", prev_bssid]
+        run_log(rb_cmd, "wifi band rollback")
+        run_log(["nmcli", "connection", "up", "uuid", uuid], "wifi band rollback up")
+        return False, f"Couldn't switch {name} to {label} — reverted"
+    return True, f"Switched to {label}"
+
+
 # ---------- theming (follow HyDE theme + translucency) ----------
 def theme_css():
     """Map HyDE's wallbash colors onto libadwaita named colors, with alpha so
@@ -848,14 +1032,43 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.add(self._about_page())
         log("app opened")
         # If auto-hide is already on, make sure the at-login autostart exists
-        # so it survives a logout/reboot (older installs won't have it).
-        if read_conf()["ENABLED"]:
+        # so it survives a logout/reboot; also upgrade an old bash-daemon block.
+        if read_conf()["ENABLED"] or login_hook_installed():
             ensure_login_hook()
         self._watch_state()
         # Don't let the first row grab focus (the theme highlights focused rows,
         # which looks like it's "selected"). Clear focus on open and page change.
-        self.connect("notify::visible-page", lambda *_: self._clear_focus())
-        self.connect("map", lambda *_: self._clear_focus())
+        self.connect("notify::visible-page", lambda *_: (self._clear_focus(), self._on_page_changed()))
+        self.connect("map", lambda *_: (self._clear_focus(), self._on_page_changed()))
+        self.connect("notify::visible", lambda *_: self._on_page_changed() if self.get_visible() else None)
+        for sig in ("notify::visible-page", "notify::is-active", "notify::visible", "map", "unmap"):
+            self.connect(sig, self._sync_page_timers)
+
+    # ----- page timers: live rows tick only while their page is on screen -----
+    def _page_timer(self, page, ms, cb):
+        """Run cb every `ms` ms, but only while `page` is the visible page of
+        the focused window. Hidden, unfocused or on another page, the timer is
+        removed entirely, so an open-but-idle window costs no wakeups."""
+        if not hasattr(self, "_page_timers"):
+            self._page_timers = []
+        self._page_timers.append({"page": page, "ms": ms, "cb": cb, "src": 0})
+
+    def _sync_page_timers(self, *_):
+        live = self.get_visible() and self.is_active()
+        cur = self.get_visible_page() if live else None
+        for t in getattr(self, "_page_timers", []):
+            if t["page"] is cur and not t["src"]:
+                t["cb"]()  # catch up at once when the page comes back
+                tick = (lambda c=t["cb"]: (c(), True)[1])
+                t["src"] = (GLib.timeout_add_seconds(t["ms"] // 1000, tick)
+                            if t["ms"] % 1000 == 0 else GLib.timeout_add(t["ms"], tick))
+            elif t["page"] is not cur and t["src"]:
+                GLib.source_remove(t["src"])
+                t["src"] = 0
+
+    def _on_page_changed(self):
+        if getattr(self, "_conn_page", None) is not None and self.get_visible_page() is self._conn_page:
+            self._refresh_wifi_ui()
 
     def _clear_focus(self):
         def clear():
@@ -1285,8 +1498,18 @@ class SettingsWindow(Adw.PreferencesWindow):
         except OSError:
             pass
         try:
-            with open(os.path.join(CONF_DIR, "live-wallpaper.conf"), "w") as f:
-                f.write("ENABLED=0\n")
+            os.remove(os.path.join(GLib.get_user_runtime_dir(), "hypr-settings-live.running"))
+        except OSError:
+            pass
+        conf = os.path.join(CONF_DIR, "live-wallpaper.conf")
+        try:
+            with open(conf) as f:   # keep other keys, e.g. PAUSE_ON_BATTERY
+                keep = [l for l in f if not re.match(r"(ENABLED|VIDEO)=", l)]
+        except OSError:
+            keep = []
+        try:
+            with open(conf, "w") as f:
+                f.write("ENABLED=0\n" + "".join(keep))
         except OSError:
             pass
 
@@ -1311,7 +1534,9 @@ class SettingsWindow(Adw.PreferencesWindow):
         # Stop any live wallpaper first, otherwise it draws on top and the image
         # never shows — this was the "wallpaper won't change" bug.
         self._kill_live_quiet()
-        run_bg([HYDE_SHELL, "wallpaper", "-s", path])
+        # --global: HyDE restores the *global* wallpaper at login, so without it
+        # the chosen image is lost on restart.
+        run_bg([HYDE_SHELL, "wallpaper", "--global", "-s", path])
         self.toast(f"Wallpaper → {os.path.basename(path)}")
         log(f"set image {path}")
         GLib.timeout_add(800, lambda: (self._update_live_ui(), False)[1])
@@ -1368,13 +1593,28 @@ class SettingsWindow(Adw.PreferencesWindow):
     # ===== Connectivity (Wi-Fi + Bluetooth) =====
     def _connectivity_page(self):
         page = Adw.PreferencesPage(title="Connectivity", icon_name="network-wireless-symbolic")
+        self._conn_page = page
+        self._wifi_band_busy = False
 
         gw = Adw.PreferencesGroup(title="Wi-Fi")
         page.add(gw)
-        self.sw_wifi = Adw.SwitchRow(title="Wi-Fi", subtitle=self._wifi_status())
-        self.sw_wifi.set_active(run(["nmcli", "radio", "wifi"]).stdout.strip() == "enabled")
+        self.sw_wifi = Adw.SwitchRow(title="Wi-Fi")
         self.sw_wifi.connect("notify::active", self._on_wifi)
         gw.add(self.sw_wifi)
+
+        self.row_wifi_band = Adw.ActionRow(title="Frequency band")
+        self.band_toggle = Adw.ToggleGroup(valign=Gtk.Align.CENTER, homogeneous=False)
+        for key, label, tip in (
+            ("bg", "2.4 GHz", "Prefer/pin 2.4 GHz (longer range)"),
+            ("a", "5 GHz", "Prefer/pin 5 GHz (faster, less interference)"),
+            ("auto", "Auto", "Let NetworkManager choose automatically"),
+        ):
+            self.band_toggle.add(Adw.Toggle(name=key, label=label, tooltip=tip))
+        self.band_toggle.connect("notify::active-name", self._on_wifi_band)
+        self.row_wifi_band.add_suffix(self.band_toggle)
+        gw.add(self.row_wifi_band)
+
+        self._refresh_wifi_ui()
         self._row_button(gw, "Show password", "", "View", self._show_wifi_password)
         if have("nm-connection-editor"):
             self._row_button(gw, "Manage networks", "", "Open",
@@ -1394,30 +1634,84 @@ class SettingsWindow(Adw.PreferencesWindow):
                              lambda: run_bg(["blueman-manager"]))
         return page
 
-    def _wifi_status(self):
+    def _wifi_status(self, info=None, band_label=None):
         # Use active connections (instant) instead of `dev wifi`, which triggers
         # a Wi-Fi scan that can block for several seconds on launch.
-        cp = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
-        for line in cp.stdout.splitlines():
-            parts = line.rsplit(":", 1)
-            if len(parts) == 2 and "wireless" in parts[1]:
-                return "Connected to " + parts[0]
-        return "Not connected"
+        info = info if info is not None else active_wifi_info()
+        if not info:
+            return "Not connected"
+        if band_label is None:
+            _, band_label = _band_from_freq(wifi_freq_mhz(info["device"]))
+        return f"Connected to {info['name']} · {band_label}" if band_label else f"Connected to {info['name']}"
 
-    def _active_wifi_name(self):
-        cp = run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
-        for line in cp.stdout.splitlines():
-            parts = line.rsplit(":", 1)
-            if len(parts) == 2 and "wireless" in parts[1]:
-                return parts[0]
-        return None
+    def _refresh_wifi_ui(self):
+        radio_on = run(["nmcli", "radio", "wifi"]).stdout.strip() == "enabled"
+        info = active_wifi_info() if radio_on else None
+        freq = wifi_freq_mhz(info["device"]) if info else None
+        _, band_label = _band_from_freq(freq)
+
+        self._guard("wifi_radio", True)
+        self.sw_wifi.set_active(radio_on)
+        self.sw_wifi.set_subtitle(self._wifi_status(info, band_label) if info else "Not connected")
+        self._guard("wifi_radio", False)
+
+        if self._wifi_band_busy:
+            return
+        if not info:
+            self.row_wifi_band.set_subtitle("Not connected")
+            self.band_toggle.set_sensitive(False)
+            return
+
+        prof_band, _ = wifi_band_profile(info["uuid"])
+        if freq and band_label:
+            if prof_band == "auto":
+                sub = f"{info['name']} · Currently {band_label} ({freq} MHz)"
+            else:
+                sub = f"{info['name']} · {band_label} ({freq} MHz) · Pinned"
+        else:
+            sub = info["name"]
+        self.row_wifi_band.set_subtitle(sub)
+        self.band_toggle.set_sensitive(True)
+        self._guard("wifi_band", True)
+        self.band_toggle.set_active_name(prof_band)
+        self._guard("wifi_band", False)
+
+    def _on_wifi_band(self, group, _):
+        if self._guarded("wifi_band") or self._wifi_band_busy:
+            return
+        target = group.get_active_name()
+        if target not in ("bg", "a", "auto"):
+            return
+        info = active_wifi_info()
+        if not info:
+            self.toast("Not connected to Wi-Fi")
+            self._refresh_wifi_ui()
+            return
+
+        label = _WIFI_BAND_LABELS[target]
+        self._wifi_band_busy = True
+        self.band_toggle.set_sensitive(False)
+        self.row_wifi_band.set_subtitle(f"Switching {info['name']} to {label}…")
+
+        def worker():
+            ok, msg = switch_wifi_band(info, target)
+            GLib.idle_add(self._finish_wifi_band_switch, ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_wifi_band_switch(self, _ok, msg):
+        self._wifi_band_busy = False
+        self._refresh_wifi_ui()
+        self.toast(msg)
+        return False
 
     def _show_wifi_password(self):
-        name = self._active_wifi_name()
+        info = active_wifi_info()
+        name = info["name"] if info else None
         if not name:
             self.toast("Not connected to Wi-Fi")
             return
-        cp = run(["nmcli", "-s", "-g", "802-11-wireless-security.psk", "connection", "show", name])
+        cp = run(["nmcli", "-s", "-g", "802-11-wireless-security.psk", "connection", "show", "uuid", info["uuid"]])
         psk = (cp.stdout or "").strip()
         if not psk:
             self.toast(f"No stored password for “{name}” (open network, or needs authorization)")
@@ -1436,8 +1730,11 @@ class SettingsWindow(Adw.PreferencesWindow):
             self.toast("Password copied")
 
     def _on_wifi(self, row, _):
+        if self._guarded("wifi_radio"):
+            return
         run_log(["nmcli", "radio", "wifi", "on" if row.get_active() else "off"], "wifi toggle")
-        GLib.timeout_add(1200, lambda: (row.set_subtitle(self._wifi_status()), False)[1])
+        GLib.timeout_add(1200, lambda: (self._refresh_wifi_ui(), False)[1])
+        GLib.timeout_add(3500, lambda: (self._refresh_wifi_ui(), False)[1])
         self.toast("Wi-Fi " + ("on" if row.get_active() else "off"))
 
     def _bt_powered(self):
@@ -1491,7 +1788,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self._audio_sink_names = []
         self._applied_members = []
         self._rebuild_audio_lists()
-        self._audio_poll_id = GLib.timeout_add(2500, self._audio_poll)
+        self._page_timer(page, 2500, self._audio_poll)
         return page
 
     def _rebuild_audio_lists(self):
@@ -1516,7 +1813,11 @@ class SettingsWindow(Adw.PreferencesWindow):
             self._audio_members_group.add(row)
             self._member_rows.append(row)
 
-        labels = [s["desc"] for s in self._audio_sinks] + ["All speakers at once"]
+        # Picker targets: one per usable port (so the headphone jack shows up),
+        # one per other sink, then the combined option.
+        self._audio_targets = output_targets()
+        self._audio_target_sig = [(t["name"], t["port"]) for t in self._audio_targets]
+        labels = [t["desc"] for t in self._audio_targets] + ["All speakers at once"]
         self._guard("sink", True)
         self.combo_sink.set_model(Gtk.StringList.new(labels))
         self._refresh_sink_combo(guarded=True)
@@ -1527,11 +1828,19 @@ class SettingsWindow(Adw.PreferencesWindow):
 
     def _refresh_sink_combo(self, guarded=False):
         cur = default_sink()
+        targets = getattr(self, "_audio_targets", [])
         if cur == COMBINE_SINK:
-            i = len(self._audio_sinks)
+            i = len(targets)
         else:
-            i = next((j for j, s in enumerate(self._audio_sinks)
-                      if s["name"] == cur), 0)
+            # Prefer the target whose port is the sink's active port; fall back
+            # to the first target on that sink.
+            active = {p["port"] for p in sink_ports(cur) if p.get("active")} if cur else set()
+            i = next((j for j, t in enumerate(targets)
+                      if t["name"] == cur and t["kind"] == "port"
+                      and t["port"] in active), None)
+            if i is None:
+                i = next((j for j, t in enumerate(targets)
+                          if t["name"] == cur), 0)
         if not guarded:
             self._guard("sink", True)
         self.combo_sink.set_selected(i)
@@ -1542,7 +1851,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         if self._guarded("sink"):
             return
         idx = row.get_selected()
-        if idx == len(self._audio_sinks):              # "All speakers at once"
+        if idx == len(self._audio_targets):            # "All speakers at once"
             members = self._selected_members()
             if len(members) < 2:
                 self.toast("Tick at least two outputs below first")
@@ -1556,9 +1865,11 @@ class SettingsWindow(Adw.PreferencesWindow):
                 self._refresh_sink_combo()
         else:
             stop_combine()
-            s = self._audio_sinks[idx]
-            set_default_sink(s["name"])
-            self.toast(f"Playing on {s['desc']}")
+            t = self._audio_targets[idx]
+            set_default_sink(t["name"])
+            if t["kind"] == "port":                    # route to the chosen jack
+                set_sink_port(t["name"], t["port"])
+            self.toast(f"Playing on {t['desc']}")
 
     def _on_member_toggle(self, name, row):
         self._member_state[name] = row.get_active()
@@ -1595,14 +1906,22 @@ class SettingsWindow(Adw.PreferencesWindow):
         return False
 
     def _audio_poll(self):
-        """Keep the device list in step with what's actually connected."""
+        """Keep the device list in step with what's actually connected —
+        including the 3.5 mm jack, which changes ports (not the sink name) when
+        you plug or unplug headphones."""
         names = [s["name"] for s in audio_sinks()]
-        if names != self._audio_sink_names:
+        targets = output_targets()
+        sig = [(t["name"], t["port"]) for t in targets]
+        if names != self._audio_sink_names or sig != getattr(self, "_audio_target_sig", None):
             self._rebuild_audio_lists()
             if combine_sink_present():
                 desired = self._selected_members()
                 if desired != self._applied_members:
                     self._apply_combine_live()
+        else:
+            # Same outputs, but the active port may have flipped (jack sensing
+            # auto-switched speaker <-> headphones): keep the selection honest.
+            self._refresh_sink_combo()
         return True
 
     # ===== Date & Time =====
@@ -1614,7 +1933,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.row_clock = Adw.ActionRow()
         g.add(self.row_clock)
         self._tick_clock()
-        GLib.timeout_add_seconds(1, self._tick_clock)
+        self._page_timer(page, 1000, self._tick_clock)
 
         cal_row = Adw.PreferencesGroup()
         page.add(cal_row)
@@ -1743,16 +2062,8 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         # live updates
         self._update_battery()
-        self._bat_src = GLib.timeout_add_seconds(2, self._update_battery)
-        self.connect("close-request", self._stop_battery)
+        self._page_timer(page, 2000, self._update_battery)
         return page
-
-    def _stop_battery(self, *_):
-        src = getattr(self, "_bat_src", 0)
-        if src:
-            GLib.source_remove(src)
-            self._bat_src = 0
-        return False
 
     def _update_battery(self):
         info = battery_info()

@@ -28,8 +28,12 @@ pkgver() {
 package() {
   cd "$_pkgname"
   install -Dm755 hypr-settings.py            "$pkgdir/usr/share/hypr-settings/hypr-settings.py"
-  install -Dm755 scripts/waybar-autohide.sh   "$pkgdir/usr/share/hypr-settings/waybar-autohide.sh"
-  install -Dm755 scripts/mpvpaper-powersave.sh "$pkgdir/usr/share/hypr-settings/mpvpaper-powersave.sh"
+  install -Dm755 scripts/coffee.sh            "$pkgdir/usr/share/hypr-settings/coffee.sh"
+  install -Dm755 scripts/lid-handler.sh       "$pkgdir/usr/share/hypr-settings/lid-handler.sh"
+  # Hyprland modules: copy these to ~/.config/hypr and require() them from hyprland.lua
+  for m in waybar_autohide live_wallpaper_guard laptop_display_guard; do
+    install -Dm644 "scripts/$m.lua" "$pkgdir/usr/share/hypr-settings/$m.lua"
+  done
   install -Dm755 scripts/live-wallpaper.sh     "$pkgdir/usr/share/hypr-settings/live-wallpaper.sh"
 
   install -d "$pkgdir/usr/bin"
